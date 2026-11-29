@@ -8,8 +8,8 @@
 import { spawn, exec, ChildProcess } from "child_process";
 import * as fs from "fs";
 import { createInterface } from "readline";
-import { runHarnessImageTurn } from "./deepseek-acp";
-import { prepareHarnessArgs, parseHarnessFinal, isCodexConnectionFailure, isCodexUsageLimitFailure, type HarnessFinalEvent } from "./deepseek-harness";
+import { runHarnessTurn } from "./deepseek-acp";
+import { prepareHarnessAcpArgs, defaultDeepSeekSelection, isCodexConnectionFailure, isCodexUsageLimitFailure } from "./deepseek-harness";
 import { forkBeforeMessage } from "./codex-session";
 import { type RewindMessage } from "./rewind-logic";
 import {
@@ -44,13 +44,19 @@ export interface CodexBridgeSettings {
   requestTimeoutMinutes: number;
   deepSeekFallback?: boolean;
   deepSeekHarnessPath?: string;
+  deepSeekProvider?: string;
+  deepSeekModel?: string;
+  deepSeekModelLabel?: string;
+  deepSeekEffort?: string;
 }
 
 export interface SendPromptOpts {
   prompt: string;
   sessionId?: string;   // undefined for new chat, UUID for resume
   imagePaths?: string[];
+  deepSeekImagePaths?: string[];
   deepSeekSession?: boolean;
+  directDeepSeek?: boolean;
   fallbackPrompt?: () => string;
   owner?: object;       // the chat pane; each pane may run one request at a time
 }
@@ -60,6 +66,9 @@ export interface CodexStreamEvent {
   content: string;
   threadId?: string;
   deepSeek?: boolean;
+  deepSeekProvider?: string;
+  deepSeekModel?: string;
+  deepSeekEffort?: string;
   fallbackReason?: "connection" | "usage-limit";
   usage?: {
     input_tokens?: number;
@@ -194,7 +203,7 @@ export async function* sendPrompt(
     return;
   }
 
-  if (opts.deepSeekSession) {
+  if (opts.deepSeekSession || opts.directDeepSeek) {
     yield* sendDeepSeekPrompt(settings, opts, vaultRoot);
     return;
   }
@@ -231,15 +240,22 @@ async function* sendDeepSeekPrompt(
     if (!settings.deepSeekHarnessPath) throw new Error("DeepSeek Harness is unavailable on this computer.");
     const executable = settings.deepSeekHarnessPath;
     if (!fs.existsSync(executable)) throw new Error("DeepSeek Harness is unavailable on this computer.");
-    const prompt = fallbackReason ? opts.fallbackPrompt?.() ?? opts.prompt : opts.prompt;
-    const sessionId = fallbackReason ? undefined : opts.sessionId;
-    const images = opts.imagePaths ?? [];
-    const { args, cleanup, permission } = prepareHarnessArgs(settings.sandboxMode, sessionId, images.length > 0);
+    const defaults = defaultDeepSeekSelection();
+    const selection = {
+      provider: settings.deepSeekProvider || defaults.provider,
+      model: settings.deepSeekModel || defaults.model,
+      reasoningEffort: settings.deepSeekEffort || defaults.reasoningEffort,
+    };
+    const prompt = !opts.deepSeekSession && opts.fallbackPrompt ? opts.fallbackPrompt() : opts.prompt;
+    const sessionId = opts.deepSeekSession ? opts.sessionId : undefined;
+    const modelLabel = settings.deepSeekModelLabel || selection.model;
+    const images = opts.deepSeekImagePaths ?? opts.imagePaths ?? [];
+    const { args, cleanup, permission } = prepareHarnessAcpArgs(settings.sandboxMode, selection);
     try {
       const child = spawn(executable, args, {
         cwd: vaultRoot, env: { ...buildCodexChildEnv(), DSH_PERMISSION_MODE: permission }, stdio: ["pipe", "pipe", "pipe"],
       });
-      const run: ActiveRun = { child, sessionId: opts.sessionId };
+      const run: ActiveRun = { child, sessionId };
       activeRuns.set(owner, run);
       const closed = new Promise<number | null>((resolve, reject) => {
         child.once("close", resolve);
@@ -251,19 +267,7 @@ async function* sendDeepSeekPrompt(
       let stderr = "";
       child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr = (stderr + chunk).slice(-1000); });
       child.stdin.on("error", () => {}); // Early failures are reported by the child.
-      const response = images.length
-        ? runHarnessImageTurn(child, vaultRoot, sessionId, prompt, images)
-        : (async () => {
-            let final: HarnessFinalEvent | undefined;
-            const lines = createInterface({ input: child.stdout });
-            lines.on("line", (line) => { final = parseHarnessFinal(line) ?? final; });
-            child.stdin.end(prompt);
-            const exitCode = await closed;
-            if (exitCode !== 0 || final?.reason.kind !== "completed" || !final.text.trim()) {
-              throw new Error(final?.reason.error?.message || stderr.trim() || "No reply received.");
-            }
-            return final;
-          })();
+      const response = runHarnessTurn(child, vaultRoot, sessionId, prompt, images, selection);
       // The process can fail during the status yield.
       void response.catch(() => {});
 
@@ -277,10 +281,10 @@ async function* sendDeepSeekPrompt(
         yield {
           type: "status",
           content: fallbackReason === "usage-limit"
-            ? "Codex usage limit reached. Trying DeepSeek Harness…"
+            ? "Codex usage limit reached. Trying DeepSeek…"
             : fallbackReason === "connection"
-              ? "Codex connection failed. Trying DeepSeek Harness…"
-              : "Thinking with DeepSeek Harness…",
+              ? "Codex connection failed. Trying DeepSeek…"
+              : `Thinking with DeepSeek (${modelLabel})…`,
         };
         let result;
         try {
@@ -298,7 +302,15 @@ async function* sendDeepSeekPrompt(
           if (!result.sessionId || (sessionId && result.sessionId !== sessionId)) {
             throw new Error("Harness returned an unexpected session ID.");
           }
-          yield { type: "thread_started", content: "", threadId: result.sessionId, deepSeek: true };
+          yield {
+            type: "thread_started",
+            content: "",
+            threadId: result.sessionId,
+            deepSeek: true,
+            deepSeekProvider: selection.provider,
+            deepSeekModel: selection.model,
+            deepSeekEffort: selection.reasoningEffort,
+          };
           yield { type: "text", content: result.text };
         }
       } finally {

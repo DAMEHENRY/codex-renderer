@@ -755,6 +755,19 @@
   min-width: 168px;
 }
 
+.cx-option-menu-group {
+  padding: 8px 10px 4px;
+  color: var(--text-muted);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.cx-option-menu-group:first-child {
+  padding-top: 2px;
+}
+
 .cx-option-menu-item {
   width: 100%;
   min-height: 34px;

@@ -15,6 +15,7 @@ import {
   App,
   ItemView,
   MarkdownRenderer,
+  MarkdownView,
   Menu,
   Modal,
   Notice,
@@ -62,7 +63,23 @@ import {
   type ContextChip,
 } from "./session-logic";
 import { getRewindDraft } from "./rewind-logic";
-import { buildHarnessHandoff, DEEPSEEK_HARNESS_PATH, DEEPSEEK_MODEL } from "./deepseek-harness";
+import { buildHarnessHandoff, fetchDeepSeekCatalog, DEEPSEEK_HARNESS_PATH } from "./deepseek-harness";
+import {
+  DEFAULT_DEEPSEEK_EFFORT,
+  DEFAULT_DEEPSEEK_MODEL,
+  DEEPSEEK_ACCOUNT_PROVIDER,
+  DEEPSEEK_PROVIDER_LABEL,
+  encodeDeepSeekModel,
+  findDeepSeekModel,
+  getBuiltinDeepSeekCatalog,
+  getDeepSeekEffortIds,
+  getDeepSeekEffortLabel,
+  getDeepSeekEffortOptions,
+  isDeepSeekModelValue,
+  normalizeDeepSeekCatalog,
+  parseDeepSeekModelValue,
+  type DeepSeekModelEntry,
+} from "./deepseek-models";
 
 /* ================================================================== */
 /*  Constants                                                         */
@@ -80,6 +97,15 @@ const CODEX_LOGO_SVG = '<g transform="scale(5)"><path d="M13.333 11.418C13.7002 
 const MAX_CONVERSATIONS = 20;
 const WRITE_DEBOUNCE_MS = 500;
 const SELECTION_POLL_MS = 250;
+/** Re-check the account's DeepSeek listing at most this often. */
+const DEEPSEEK_CATALOG_TTL_MS = 5 * 60 * 1000;
+/**
+ * ACP carries images inline as base64. The Harness base64 validator overflows
+ * its stack on multi-megabyte payloads, so large images are re-encoded before
+ * a DeepSeek turn; 1.4 MB of JPEG stays well below that boundary.
+ */
+const ACP_IMAGE_SAFE_BYTES = 1_400_000;
+const ACP_IMAGE_MAX_EDGE = 1568;
 
 /** Popout window geometry: a chat column, cascaded so windows never stack exactly. */
 const POPOUT_WIDTH = 520;
@@ -94,6 +120,12 @@ export interface CodexRendererSettings {
   codexCliPath: string;
   modelPresets: string[];
   modelCatalog: any[];
+  deepSeekCatalog: DeepSeekModelEntry[];
+  deepSeekCatalogUpdatedAt: number;
+  deepSeekCatalogSource: "listing" | "builtin" | "";
+  deepSeekProvider: string;
+  deepSeekModel: string;
+  deepSeekEffort: string;
   selectedModel: string;
   reasoningEffort: string;
   webSearchMode: string;
@@ -110,6 +142,12 @@ const DEFAULT_SETTINGS: CodexRendererSettings = {
   codexCliPath: "codex",
   modelPresets: getFallbackModelCatalog().map((m) => m.slug),
   modelCatalog: getFallbackModelCatalog(),
+  deepSeekCatalog: getBuiltinDeepSeekCatalog(),
+  deepSeekCatalogUpdatedAt: 0,
+  deepSeekCatalogSource: "builtin",
+  deepSeekProvider: DEEPSEEK_ACCOUNT_PROVIDER,
+  deepSeekModel: DEFAULT_DEEPSEEK_MODEL,
+  deepSeekEffort: DEFAULT_DEEPSEEK_EFFORT,
   selectedModel: "",
   reasoningEffort: "default",
   webSearchMode: "off",
@@ -132,6 +170,7 @@ interface ChatMessage {
   displayContent: string;
   composerText?: string;
   deepSeek?: boolean;
+  deepSeekModel?: string;
   timestamp: number;
   sendStatus: SendStatus;
   contextAttachments: ContextChip[];
@@ -160,6 +199,7 @@ interface Conversation {
   createdAt: number;
   updatedAt: number;
   lastModel: string;
+  lastModelLabel?: string;
   lastEffort?: string;
   rewindSourceId?: string;
   messages: ChatMessage[];
@@ -409,6 +449,14 @@ function postProcessVaultLinks(el: HTMLElement, app: App): void {
 /*  Utility                                                           */
 /* ================================================================== */
 
+/** Model name shown in history for either provider. */
+function conversationModelLabel(conv: Conversation): string {
+  if (!conv.deepSeek) return conv.lastModel || "";
+  const parsed = parseDeepSeekModelValue(conv.lastModel);
+  const bundled = parsed ? getBuiltinDeepSeekCatalog().find((entry) => entry.model === parsed.model) : undefined;
+  return conv.lastModelLabel || bundled?.displayName || parsed?.model || "DeepSeek";
+}
+
 function formatRelativeDate(ts: number): string {
   const d = new Date(ts);
   const now = new Date();
@@ -430,9 +478,12 @@ export default class CodexRendererPlugin extends Plugin {
   settings!: CodexRendererSettings;
   historyStore!: HistoryStore;
   private freshChatLeaves = new WeakSet<WorkspaceLeaf>();
+  private deepSeekCatalogRefresh: Promise<void> | null = null;
 
   async onload(): Promise<void> {
     await this.loadSettings();
+    this.settings.deepSeekCatalog = normalizeDeepSeekCatalog(this.settings.deepSeekCatalog);
+    if (!this.settings.deepSeekCatalogUpdatedAt) this.settings.deepSeekCatalogSource = "builtin";
 
     if (!this.settings.modelCatalog || this.settings.modelCatalog.length === 0) {
       this.settings.modelCatalog = getFallbackModelCatalog();
@@ -440,6 +491,7 @@ export default class CodexRendererPlugin extends Plugin {
       await this.saveSettings();
     }
     this.refreshModelCatalogQuietly();
+    void this.refreshDeepSeekCatalogQuietly();
 
     this.historyStore = new HistoryStore(this.app);
     this.historyStore.load();
@@ -488,6 +540,42 @@ export default class CodexRendererPlugin extends Plugin {
     } catch (err) {
       console.error("Codex Renderer: failed to refresh model catalog from Codex CLI", err);
     }
+  }
+
+  /**
+   * Refresh the DeepSeek models the signed-in account offers. The account
+   * listing is the same source the Harness picker uses, so a newly rolled-out
+   * model appears without a plugin update. A failed refresh keeps the last
+   * catalog; a first run falls back to the bundled models.
+   */
+  async refreshDeepSeekCatalogQuietly(force = false): Promise<void> {
+    const age = Date.now() - (this.settings.deepSeekCatalogUpdatedAt || 0);
+    if (!force && age < DEEPSEEK_CATALOG_TTL_MS) return;
+    if (this.deepSeekCatalogRefresh) return this.deepSeekCatalogRefresh;
+    this.deepSeekCatalogRefresh = (async () => {
+      try {
+        const result = await fetchDeepSeekCatalog(DEEPSEEK_HARNESS_PATH);
+        const changed = JSON.stringify(result.models) !== JSON.stringify(this.settings.deepSeekCatalog)
+          || result.source !== this.settings.deepSeekCatalogSource;
+        this.settings.deepSeekCatalog = result.models;
+        this.settings.deepSeekCatalogUpdatedAt = result.fetchedAt;
+        this.settings.deepSeekCatalogSource = result.source;
+        await this.saveSettings();
+        if (changed) {
+          this.app.workspace.getLeavesOfType(VIEW_TYPE).forEach((leaf) => {
+            if (leaf.view instanceof CodexChatView) leaf.view.updateModelDropdownOptions();
+          });
+        }
+        if (result.source === "builtin") {
+          console.warn(`Codex Renderer: using bundled DeepSeek models (${result.detail || "no listing"}).`);
+        }
+      } catch (err) {
+        console.error("Codex Renderer: failed to refresh DeepSeek models", err);
+      } finally {
+        this.deepSeekCatalogRefresh = null;
+      }
+    })();
+    return this.deepSeekCatalogRefresh;
   }
 
   async loadSettings(): Promise<void> {
@@ -662,6 +750,13 @@ class CodexRendererSettingTab extends PluginSettingTab {
     this.plugin = plugin;
   }
 
+  private addOption(group: HTMLOptGroupElement, value: string, label: string): void {
+    const option = document.createElement("option");
+    option.value = value;
+    option.textContent = label;
+    group.appendChild(option);
+  }
+
   display(): void {
     const { containerEl } = this;
     containerEl.empty();
@@ -682,7 +777,7 @@ class CodexRendererSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName("DeepSeek Harness fallback")
-      .setDesc("When Codex hits a connection failure or usage limit before any reply or tool run, send the request, supported images and recent chat text to your signed-in DeepSeek account. Follow-ups in that chat use DeepSeek.")
+      .setDesc("Automatic failover only: when Codex hits a connection failure or usage limit before any reply or tool run, retry on your signed-in DeepSeek account with the last DeepSeek model you picked. To use DeepSeek on purpose, pick a DeepSeek model in the composer.")
       .addToggle((toggle) => toggle
         .setValue(this.plugin.settings.deepSeekFallback)
         .onChange(async (value) => {
@@ -743,39 +838,96 @@ class CodexRendererSettingTab extends PluginSettingTab {
       .setName("Model catalog status")
       .setDesc(isFallback ? "⚠️ Using fallback model catalog. Click 'Refresh models' to fetch from local Codex CLI." : `✅ Loaded ${this.plugin.settings.modelCatalog.length} models from Codex CLI.`);
 
+    const deepSeekCount = normalizeDeepSeekCatalog(this.plugin.settings.deepSeekCatalog).length;
+    const deepSeekSource = this.plugin.settings.deepSeekCatalogSource === "listing"
+      ? "live DeepSeek account listing"
+      : "bundled fallback (offline or signed out)";
+    const deepSeekUpdated = this.plugin.settings.deepSeekCatalogUpdatedAt
+      ? formatRelativeDate(this.plugin.settings.deepSeekCatalogUpdatedAt)
+      : "never";
+    new Setting(containerEl)
+      .setName("DeepSeek models")
+      .setDesc(`${deepSeekCount} models from the ${deepSeekSource}; updated ${deepSeekUpdated}. The listing is read with your signed-in Harness account token, so new DeepSeek models appear automatically.`)
+      .addButton((b) =>
+        b.setButtonText("Refresh DeepSeek models").onClick(async () => {
+          b.setDisabled(true);
+          b.setButtonText("Refreshing...");
+          await this.plugin.refreshDeepSeekCatalogQuietly(true);
+          b.setDisabled(false);
+          b.setButtonText("Refresh DeepSeek models");
+          this.display();
+        }));
+
+    const deepSeekCatalog = normalizeDeepSeekCatalog(this.plugin.settings.deepSeekCatalog);
+    const deepSeekValues = deepSeekCatalog.map((entry) => encodeDeepSeekModel(entry.provider, entry.model));
     new Setting(containerEl)
       .setName("Selected model")
-      .setDesc("Model to use. 'Default' means do not pass -m (uses Codex config).")
+      .setDesc("ChatGPT models come from the Codex CLI; DeepSeek models come from your signed-in DeepSeek account. 'Default' lets Codex choose.")
       .addDropdown((d) => {
-        d.addOption("", "Default");
+        const chatGpt = document.createElement("optgroup");
+        chatGpt.label = "ChatGPT";
+        this.addOption(chatGpt, "", "Default");
         const catalog = this.plugin.settings.modelCatalog || [];
         if (catalog.length > 0) {
           for (const m of catalog) {
-            d.addOption(m.slug, m.displayName);
+            this.addOption(chatGpt, m.slug, m.displayName);
           }
         } else {
           for (const m of this.plugin.settings.modelPresets) {
-            d.addOption(m, m);
+            this.addOption(chatGpt, m, m);
           }
         }
-        d.setValue(this.plugin.settings.selectedModel);
+        d.selectEl.appendChild(chatGpt);
+
+        const deepSeek = document.createElement("optgroup");
+        deepSeek.label = DEEPSEEK_PROVIDER_LABEL;
+        for (const entry of deepSeekCatalog) {
+          this.addOption(
+            deepSeek,
+            encodeDeepSeekModel(entry.provider, entry.model),
+            entry.inputModalities.includes("image") ? entry.displayName : `${entry.displayName} · text only`,
+          );
+        }
+        d.selectEl.appendChild(deepSeek);
+
+        const available = [""].concat(
+          catalog.map((m: any) => m.slug),
+          this.plugin.settings.modelPresets,
+          deepSeekValues,
+        );
+        d.setValue(available.includes(this.plugin.settings.selectedModel) ? this.plugin.settings.selectedModel : "");
         d.onChange(async (v) => {
           this.plugin.settings.selectedModel = v;
           await this.plugin.saveSettings();
+          this.display();
         });
       });
 
+    const selectedDeepSeek = deepSeekValues.includes(this.plugin.settings.selectedModel);
     new Setting(containerEl)
       .setName("Reasoning effort")
-      .setDesc("Override model_reasoning_effort using the same labels as the ChatGPT Codex UI. 'Use Codex default' passes no override.")
+      .setDesc(selectedDeepSeek
+        ? "DeepSeek effort levels come from the DeepSeek client: Off, Low, High, Max. The default is High."
+        : "Override model_reasoning_effort using the same labels as the ChatGPT Codex UI. 'Use Codex default' passes no override.")
       .addDropdown((d) => {
-        d.addOption("default", "Use Codex default");
-        for (const effort of ["low", "medium", "high", "xhigh", "ultra"]) {
-          d.addOption(effort, getEffortDisplayLabel(effort));
+        if (selectedDeepSeek) {
+          for (const effort of getDeepSeekEffortOptions()) {
+            d.addOption(effort.id, effort.label);
+          }
+          const deepSeekEfforts = getDeepSeekEffortIds();
+          d.setValue(deepSeekEfforts.includes(this.plugin.settings.deepSeekEffort)
+            ? this.plugin.settings.deepSeekEffort
+            : DEFAULT_DEEPSEEK_EFFORT);
+        } else {
+          d.addOption("default", "Use Codex default");
+          for (const effort of ["low", "medium", "high", "xhigh", "ultra"]) {
+            d.addOption(effort, getEffortDisplayLabel(effort));
+          }
+          d.setValue(this.plugin.settings.reasoningEffort);
         }
-        d.setValue(this.plugin.settings.reasoningEffort);
         d.onChange(async (v) => {
-          this.plugin.settings.reasoningEffort = v;
+          if (selectedDeepSeek) this.plugin.settings.deepSeekEffort = v;
+          else this.plugin.settings.reasoningEffort = v;
           await this.plugin.saveSettings();
         });
       });
@@ -880,7 +1032,7 @@ class HistoryModal extends Modal {
       const meta = info.createDiv({ cls: "cx-history-meta" });
       meta.createEl("span", { text: formatRelativeDate(conv.updatedAt) });
       if (conv.deepSeek) {
-        meta.createEl("span", { text: "DeepSeek Harness", cls: "cx-history-model" });
+        meta.createEl("span", { text: conversationModelLabel(conv), cls: "cx-history-model" });
       } else if (conv.lastModel) {
         meta.createEl("span", { text: conv.lastModel, cls: "cx-history-model" });
       }
@@ -904,6 +1056,21 @@ class HistoryModal extends Modal {
           const cmd = `codex resume --include-non-interactive ${conv.sessionId}`;
           navigator.clipboard.writeText(cmd);
           new Notice("Copied CLI resume command!");
+        });
+      } else {
+        const copyBtn = cmdRow.createEl("button", { text: "Copy Resume", cls: "cx-history-copy-btn" });
+        copyBtn.addEventListener("click", (evt) => {
+          evt.stopPropagation();
+          const cmd = `"${DEEPSEEK_HARNESS_PATH}" --profile headless --session-id ${conv.sessionId} "continue"`;
+          navigator.clipboard.writeText(cmd);
+          new Notice("Copied DeepSeek resume command!");
+        });
+
+        const copyIdBtn = cmdRow.createEl("button", { text: "Copy Session ID", cls: "cx-history-copy-btn" });
+        copyIdBtn.addEventListener("click", (evt) => {
+          evt.stopPropagation();
+          navigator.clipboard.writeText(conv.sessionId);
+          new Notice("Copied DeepSeek session ID!");
         });
       }
 
@@ -1022,7 +1189,13 @@ class CodexChatView extends ItemView {
   // State
   private messages: ChatMessage[] = [];
   private chips: ContextChip[] = [];
-  private preservedSelection: { text: string; path: string; lines: string } | null = null;
+  private preservedSelection: {
+    text: string;
+    path: string;
+    lines?: string;
+    view: MarkdownView;
+    mode: ReturnType<MarkdownView["getMode"]>;
+  } | null = null;
   private preservedPdfSelection: { text: string; path: string; page: string } | null = null;
   private isStreaming = false;
   private isRewinding = false;
@@ -1076,7 +1249,7 @@ class CodexChatView extends ItemView {
     this.welcomeEl = this.chatEl.createDiv({ cls: "cx-welcome" });
     this.welcomeEl.createEl("p", { text: "Welcome to Codex Renderer" });
     this.welcomeEl.createEl("p", {
-      text: "This plugin uses the official Codex CLI with your ChatGPT subscription. No API keys needed.",
+      text: "Runs the official Codex CLI and DeepSeek Harness locally. Pick a ChatGPT or DeepSeek model below; no API keys needed.",
       cls: "cx-welcome-sub",
     });
 
@@ -1146,13 +1319,22 @@ class CodexChatView extends ItemView {
 
     this.modelSelect.addEventListener("change", () => {
       this.plugin.settings.selectedModel = this.modelSelect.value;
-      this.plugin.saveSettings();
       this.updateEffortDropdownOptions();
+      const route = parseDeepSeekModelValue(this.modelSelect.value);
+      if (route) {
+        this.plugin.settings.deepSeekProvider = route.provider;
+        this.plugin.settings.deepSeekModel = route.model;
+        this.plugin.settings.deepSeekEffort = this.effortSelect.value;
+      } else {
+        this.plugin.settings.reasoningEffort = this.effortSelect.value;
+      }
+      this.plugin.saveSettings();
       this.closeOptionMenus();
     });
 
     this.effortSelect.addEventListener("change", () => {
-      this.plugin.settings.reasoningEffort = this.effortSelect.value;
+      if (this.isDeepSeekSelected()) this.plugin.settings.deepSeekEffort = this.effortSelect.value;
+      else this.plugin.settings.reasoningEffort = this.effortSelect.value;
       this.plugin.saveSettings();
       this.updateOptionButtonLabels();
       this.closeOptionMenus();
@@ -1193,7 +1375,10 @@ class CodexChatView extends ItemView {
     this.registerDomEvent(this.chatEl, "mouseup", () => this.deferChatQuoteSelection());
     this.registerDomEvent(this.chatEl, "keyup", () => this.deferChatQuoteSelection());
     this.registerDomEvent(this.chatEl, "scroll", () => this.hideQuotePopover());
-    this.registerDomEvent(document, "selectionchange", () => this.deferChatQuoteSelection(80));
+    this.registerDomEvent(this.containerEl.ownerDocument, "selectionchange", () => {
+      this.pollEditorSelection();
+      this.deferChatQuoteSelection(80);
+    });
     this.registerDomEvent(document, "click", () => this.closeOptionMenus());
     this.registerDomEvent(document, "mousedown", (evt) => {
       const target = evt.target as Node | null;
@@ -1643,53 +1828,68 @@ class CodexChatView extends ItemView {
   /*  Selection polling                                                 */
   /* ------------------------------------------------------------------ */
 
+  private discardSelectionFromChangedView(): void {
+    const selection = this.preservedSelection;
+    if (selection && (selection.view.getMode() !== selection.mode ||
+        selection.view.file?.path !== selection.path)) {
+      this.preservedSelection = null;
+      this.renderChips();
+    }
+  }
+
   private pollEditorSelection(): void {
+    this.discardSelectionFromChangedView();
     const leaf = this.app.workspace.activeLeaf;
     if (!leaf?.view) return;
-    const view = leaf.view as any;
+    const view = leaf.view;
 
-    // Markdown editor selection
-    if (view.editor && typeof view.editor.getSelection === "function") {
-      const sel = view.editor.getSelection();
-      if (sel && sel.trim().length > 0) {
-        this.preservedPdfSelection = null;
-        const file = view.file;
-        const filePath = file ? file.path : "unknown";
+    if (view instanceof MarkdownView) {
+      if (!view.file) return;
+      const mode = view.getMode();
+      let selection: string;
+      let lines: string | undefined;
+      if (mode === "preview") {
+        const preview = view.previewMode.containerEl;
+        const domSel = preview.ownerDocument.getSelection();
+        if (!domSel || domSel.isCollapsed ||
+            !isSelectionInsideContainer(preview, domSel.anchorNode, domSel.focusNode)) return;
+        selection = domSel.toString();
+      } else {
+        selection = view.editor.getSelection();
+        if (!selection.trim()) return;
         const from = view.editor.getCursor("from");
         const to = view.editor.getCursor("to");
-        const lines = from && to ? `${from.line + 1}-${to.line + 1}` : "unknown";
-
-        if (!this.preservedSelection ||
-            this.preservedSelection.text !== sel ||
-            this.preservedSelection.path !== filePath ||
-            this.preservedSelection.lines !== lines) {
-          this.preservedSelection = {
-            text: sel,
-            path: filePath,
-            lines: lines,
-          };
-          this.renderChips();
-        }
-        return;
+        lines = `${from.line + 1}-${to.line + 1}`;
       }
+      if (!selection.trim()) return;
+
+      const previous = this.preservedSelection;
+      if (previous?.view !== view || previous.mode !== mode ||
+          previous.text !== selection || previous.path !== view.file.path || previous.lines !== lines) {
+        this.preservedSelection = { text: selection, path: view.file.path, lines, view, mode };
+        this.preservedPdfSelection = null;
+        this.renderChips();
+      }
+      return;
     }
 
     // PDF viewer DOM selection
-    if (view.file && view.file.extension === "pdf") {
+    const pdfView = view as typeof view & { file?: TFile; contentEl?: HTMLElement };
+    if (pdfView.file?.extension === "pdf") {
       const domSel = window.getSelection();
       if (!domSel) return;
       const selText = domSel.toString().trim();
       if (selText.length > 0) {
-        const leafContainer = view.containerEl || view.contentEl;
+        const leafContainer = pdfView.containerEl || pdfView.contentEl;
         if (!isSelectionInsideContainer(leafContainer, domSel.anchorNode, domSel.focusNode)) return;
         this.preservedSelection = null;
 
         if (!this.preservedPdfSelection ||
             this.preservedPdfSelection.text !== selText ||
-            this.preservedPdfSelection.path !== view.file.path) {
+            this.preservedPdfSelection.path !== pdfView.file.path) {
           this.preservedPdfSelection = {
             text: selText,
-            path: view.file.path,
+            path: pdfView.file.path,
             page: "unknown",
           };
           this.renderChips();
@@ -2018,10 +2218,24 @@ class CodexChatView extends ItemView {
 
   private async handleSend(): Promise<void> {
     if (this.isStreaming || this.isRewinding) return;
+    this.discardSelectionFromChangedView();
     this.hideQuotePopover();
     const rawText = this.inputEl.value.trim();
     const hasImages = this.chips.some(c => c.type === "image");
     if (!rawText && !hasImages) return;
+
+    const selectedValue = this.modelSelect.value || this.plugin.settings.selectedModel;
+    const deepSeekRoute = parseDeepSeekModelValue(selectedValue);
+    const directDeepSeek = !this.deepSeek && deepSeekRoute !== null;
+    const usesDeepSeek = this.deepSeek || directDeepSeek;
+    const deepSeekCatalog = this.deepSeekCatalog();
+    const deepSeekEntry = deepSeekRoute
+      ? findDeepSeekModel(deepSeekCatalog, deepSeekRoute.provider, deepSeekRoute.model)
+      : undefined;
+    if (usesDeepSeek && hasImages && deepSeekEntry && !deepSeekEntry.inputModalities.includes("image")) {
+      new Notice(`${deepSeekEntry.displayName} can only read text. Switch to an image-capable DeepSeek model or remove the image, then send again.`, 9000);
+      return;
+    }
 
     // Lock the conversation before asynchronous context reads begin.
     this.isStreaming = true;
@@ -2158,6 +2372,14 @@ class CodexChatView extends ItemView {
     const imagePaths = allChips
       .filter((c) => c.type === "image" && c.sourcePath)
       .map((c) => this.resolveImagePath(c.sourcePath));
+    let deepSeekImagePaths = imagePaths;
+    let cleanupPreparedImages: () => void = () => {};
+    if (imagePaths.length > 0 && (usesDeepSeek || this.plugin.settings.deepSeekFallback)) {
+      this.showStatus("Preparing images…");
+      const prepared = await this.prepareDeepSeekImagePaths(imagePaths);
+      deepSeekImagePaths = prepared.paths;
+      cleanupPreparedImages = prepared.cleanup;
+    }
 
     // Start streaming
     this.isStreaming = true;
@@ -2169,17 +2391,28 @@ class CodexChatView extends ItemView {
     // Resolve vault root
     const vaultRoot = (this.app.vault.adapter as any).basePath || "";
 
+    const deepSeekEffort = usesDeepSeek
+      ? (this.effortSelect.value || this.plugin.settings.deepSeekEffort || DEFAULT_DEEPSEEK_EFFORT)
+      : (this.plugin.settings.deepSeekEffort || DEFAULT_DEEPSEEK_EFFORT);
+    const fallbackProvider = this.plugin.settings.deepSeekProvider || DEEPSEEK_ACCOUNT_PROVIDER;
+    const fallbackModel = this.plugin.settings.deepSeekModel || DEFAULT_DEEPSEEK_MODEL;
+    const fallbackEntry = findDeepSeekModel(deepSeekCatalog, fallbackProvider, fallbackModel);
+
     const bridgeSettings: CodexBridgeSettings = {
       codexCliPath: this.plugin.settings.codexCliPath,
       modelPresets: this.plugin.settings.modelPresets,
-      selectedModel: this.plugin.settings.selectedModel,
-      reasoningEffort: this.effortSelect.value,
+      selectedModel: usesDeepSeek ? "" : selectedValue,
+      reasoningEffort: usesDeepSeek ? deepSeekEffort : this.effortSelect.value,
       webSearchMode: this.plugin.settings.webSearchMode,
       sandboxMode: this.plugin.settings.sandboxMode,
       approvalPolicy: this.plugin.settings.approvalPolicy,
       requestTimeoutMinutes: this.plugin.settings.requestTimeoutMinutes,
       deepSeekFallback: this.plugin.settings.deepSeekFallback,
       deepSeekHarnessPath: DEEPSEEK_HARNESS_PATH,
+      deepSeekProvider: deepSeekRoute?.provider || fallbackProvider,
+      deepSeekModel: deepSeekEntry?.model || deepSeekRoute?.model || fallbackModel,
+      deepSeekModelLabel: deepSeekEntry?.displayName || fallbackEntry?.displayName || deepSeekRoute?.model || fallbackModel,
+      deepSeekEffort,
     };
 
     let accumulatedText = "";
@@ -2193,8 +2426,10 @@ class CodexChatView extends ItemView {
         prompt: fullPrompt,
         sessionId: originalSessionId || undefined,
         deepSeekSession: this.deepSeek,
+        directDeepSeek,
         fallbackPrompt: () => buildHarnessHandoff(this.messages.slice(0, assistantIdx - 1), fullPrompt),
         imagePaths,
+        deepSeekImagePaths,
         owner: this,
       }, vaultRoot);
 
@@ -2206,13 +2441,25 @@ class CodexChatView extends ItemView {
             if (evt.threadId) {
               this.sessionId = evt.threadId;
               if (evt.deepSeek) {
-                if (!this.deepSeek) {
+                const switched = !this.deepSeek;
+                if (switched) {
                   this.fallbackSourceId = originalSessionId || undefined;
                   this.rewindSourceId = undefined;
                 }
                 this.deepSeek = true;
                 assistantMsg.deepSeek = true;
-                this.labelDeepSeekReply(assistantWrapper);
+                if (evt.deepSeekModel) {
+                  const entry = findDeepSeekModel(
+                    this.deepSeekCatalog(),
+                    evt.deepSeekProvider || "",
+                    evt.deepSeekModel,
+                  );
+                  assistantMsg.deepSeekModel = entry?.displayName || evt.deepSeekModel;
+                }
+                if (switched) {
+                  this.updateModelDropdownOptions();
+                  this.selectDeepSeekRoute(evt.deepSeekProvider, evt.deepSeekModel, evt.deepSeekEffort);
+                }
                 this.updateOptionButtonLabels();
               }
             }
@@ -2299,6 +2546,7 @@ class CodexChatView extends ItemView {
       assistantMsg.displayContent = accumulatedText;
       this.renderAssistantMessage(assistantContent, accumulatedText, version);
     } finally {
+      cleanupPreparedImages();
       this.isStreaming = false;
       this.setStreamingUI(false);
       this.showStatus("");
@@ -2391,6 +2639,10 @@ class CodexChatView extends ItemView {
     this.sessionId = null;
     this.deepSeek = false;
     this.fallbackSourceId = undefined;
+    // Drop the previous chat's provider-bound value so New Chat follows the
+    // composer's global choice again (Codex after an automatic fallback).
+    this.modelSelect.value = "";
+    this.updateModelDropdownOptions();
     this.updateOptionButtonLabels();
     this.rewindSourceId = undefined;
     this.preservedSelection = null;
@@ -2400,7 +2652,7 @@ class CodexChatView extends ItemView {
     this.welcomeEl = this.chatEl.createDiv({ cls: "cx-welcome" });
     this.welcomeEl.createEl("p", { text: "Welcome to Codex Renderer" });
     this.welcomeEl.createEl("p", {
-      text: "This plugin uses the official Codex CLI with your ChatGPT subscription. No API keys needed.",
+      text: "Runs the official Codex CLI and DeepSeek Harness locally. Pick a ChatGPT or DeepSeek model below; no API keys needed.",
       cls: "cx-welcome-sub",
     });
     this.renderChips();
@@ -2448,20 +2700,31 @@ class CodexChatView extends ItemView {
     this.renderChips();
     this.scrollToBottom();
 
-    // Restore model selection
-    const catalog = this.plugin.settings.modelCatalog || [];
-    const allPresets = catalog.map((m: any) => m.slug).concat(this.plugin.settings.modelPresets);
-    if (conv.lastModel && allPresets.includes(conv.lastModel)) {
+    // Restore model and effort. DeepSeek conversations only offer DeepSeek
+    // models; older saved chats may still carry a ChatGPT slug.
+    this.updateModelDropdownOptions();
+    const availableModels = Array.from(this.modelSelect.options).map((option) => option.value);
+    const fallbackOrigin = this.deepSeek && Boolean(conv.fallbackSourceId);
+    if (conv.lastModel && availableModels.includes(conv.lastModel)) {
       this.modelSelect.value = conv.lastModel;
-      this.plugin.settings.selectedModel = conv.lastModel;
-      this.plugin.saveSettings();
+      // A fallback chat keeps the user's ChatGPT choice for the next New Chat.
+      if (!fallbackOrigin) this.plugin.settings.selectedModel = conv.lastModel;
+    } else if (this.deepSeek) {
+      this.modelSelect.value = this.defaultDeepSeekValue();
+    }
+    const restoredRoute = parseDeepSeekModelValue(this.modelSelect.value);
+    if (restoredRoute) {
+      this.plugin.settings.deepSeekProvider = restoredRoute.provider;
+      this.plugin.settings.deepSeekModel = restoredRoute.model;
     }
     this.updateEffortDropdownOptions();
-    if (conv.lastEffort) {
+    const availableEfforts = Array.from(this.effortSelect.options).map((option) => option.value);
+    if (conv.lastEffort && availableEfforts.includes(conv.lastEffort)) {
       this.effortSelect.value = conv.lastEffort;
-      this.plugin.settings.reasoningEffort = conv.lastEffort;
-      this.plugin.saveSettings();
     }
+    if (this.isDeepSeekSelected()) this.plugin.settings.deepSeekEffort = this.effortSelect.value;
+    else this.plugin.settings.reasoningEffort = this.effortSelect.value;
+    this.plugin.saveSettings();
     this.renderModelMenu();
     this.renderEffortMenu();
     this.updateOptionButtonLabels();
@@ -2492,6 +2755,7 @@ class CodexChatView extends ItemView {
       createdAt: this.messages[0]?.timestamp || Date.now(),
       updatedAt: Date.now(),
       lastModel: this.modelSelect.value,
+      lastModelLabel: this.modelSelect.selectedOptions[0]?.text.replace(/\s+·\s+text only$/, ""),
       lastEffort: this.effortSelect.value,
       rewindSourceId: this.rewindSourceId,
       messages: cloneMessage(this.messages),
@@ -2538,7 +2802,6 @@ class CodexChatView extends ItemView {
       if (this.deepSeek) rewindBtn.style.display = "none";
       rewindBtn.addEventListener("click", () => { void this.handleRewind(index); });
     } else {
-      if (msg.deepSeek) this.labelDeepSeekReply(wrapper);
       const content = wrapper.createDiv({ cls: "cx-message-content" });
       if (msg.displayContent) {
         this.renderAssistantMessage(content, msg.displayContent, this.messageVersion);
@@ -2548,8 +2811,20 @@ class CodexChatView extends ItemView {
     return wrapper;
   }
 
-  private labelDeepSeekReply(wrapper: HTMLDivElement): void {
-    wrapper.prepend(wrapper.createDiv({ cls: "cx-history-model", text: "DeepSeek Harness" }));
+  /** Point the composer at the exact DeepSeek route a fallback or switch used. */
+  private selectDeepSeekRoute(provider?: string, model?: string, effort?: string): void {
+    if (!this.modelSelect || !provider || !model) return;
+    const value = encodeDeepSeekModel(provider, model);
+    const available = Array.from(this.modelSelect.options).map((option) => option.value);
+    if (available.includes(value)) this.modelSelect.value = value;
+    this.plugin.settings.deepSeekProvider = provider;
+    this.plugin.settings.deepSeekModel = model;
+    this.updateEffortDropdownOptions();
+    if (effort && Array.from(this.effortSelect.options).some((option) => option.value === effort)) {
+      this.effortSelect.value = effort;
+    }
+    this.plugin.settings.deepSeekEffort = this.effortSelect.value;
+    this.plugin.saveSettings();
   }
 
   private getMessageContentEl(wrapper: HTMLDivElement): HTMLDivElement {
@@ -2588,8 +2863,8 @@ class CodexChatView extends ItemView {
     this.sendBtn.disabled = this.isRewinding;
     this.newChatBtn.disabled = busy;
     this.historyBtn.disabled = busy;
-    this.modelMenuBtn.disabled = busy || this.deepSeek;
-    this.effortMenuBtn.disabled = busy || this.deepSeek;
+    this.modelMenuBtn.disabled = busy;
+    this.effortMenuBtn.disabled = busy;
     this.chatEl.querySelectorAll<HTMLButtonElement>(".cx-rewind-btn").forEach((button) => {
       button.disabled = busy;
       button.style.display = this.deepSeek ? "none" : "";
@@ -2605,6 +2880,8 @@ class CodexChatView extends ItemView {
     if (!shouldOpen) return;
 
     if (kind === "model") {
+      // The listing may have rolled out new models since the last check.
+      void this.plugin.refreshDeepSeekCatalogQuietly();
       this.renderModelMenu();
     } else {
       this.renderEffortMenu();
@@ -2622,7 +2899,20 @@ class CodexChatView extends ItemView {
 
   private renderModelMenu(): void {
     this.modelMenuEl.empty();
-    const options = Array.from(this.modelSelect.options);
+    const groups = Array.from(this.modelSelect.querySelectorAll("optgroup"));
+    if (groups.length === 0) {
+      this.renderModelMenuOptions(Array.from(this.modelSelect.options));
+      return;
+    }
+    for (const group of groups) {
+      const options = Array.from(group.querySelectorAll("option"));
+      if (options.length === 0) continue;
+      this.modelMenuEl.createDiv({ cls: "cx-option-menu-group", text: group.label });
+      this.renderModelMenuOptions(options);
+    }
+  }
+
+  private renderModelMenuOptions(options: HTMLOptionElement[]): void {
     for (const option of options) {
       const row = this.modelMenuEl.createEl("button", {
         cls: `cx-option-menu-item${option.value === this.modelSelect.value ? " is-selected" : ""}`,
@@ -2658,9 +2948,29 @@ class CodexChatView extends ItemView {
     }
   }
 
+  private isDeepSeekSelected(): boolean {
+    return this.deepSeek || isDeepSeekModelValue(this.modelSelect?.value);
+  }
+
+  private deepSeekCatalog(): DeepSeekModelEntry[] {
+    return normalizeDeepSeekCatalog(this.plugin.settings.deepSeekCatalog);
+  }
+
+  private defaultDeepSeekValue(): string {
+    const catalog = this.deepSeekCatalog();
+    const stored = parseDeepSeekModelValue(this.plugin.settings.selectedModel);
+    if (stored && findDeepSeekModel(catalog, stored.provider, stored.model)) {
+      return this.plugin.settings.selectedModel;
+    }
+    const first = catalog[0];
+    return first ? encodeDeepSeekModel(first.provider, first.model) : "";
+  }
+
   private updateOptionButtonLabels(): void {
-    const modelLabel = this.deepSeek ? DEEPSEEK_MODEL : this.modelSelect.selectedOptions[0]?.text || "Default";
-    const effortLabel = this.deepSeek ? "DeepSeek Harness default" : this.effortSelect.selectedOptions[0]?.text || "Effort: Default";
+    const modelLabel = this.modelSelect.selectedOptions[0]?.text
+      || (this.isDeepSeekSelected() ? DEEPSEEK_PROVIDER_LABEL : "Default");
+    const effortLabel = this.effortSelect.selectedOptions[0]?.text
+      || (this.isDeepSeekSelected() ? `Effort: ${getDeepSeekEffortLabel(DEFAULT_DEEPSEEK_EFFORT)}` : "Effort: Default");
     this.modelMenuBtn.title = `Model: ${modelLabel}`;
     this.modelMenuBtn.setAttribute("aria-label", `Model: ${modelLabel}`);
     this.effortMenuBtn.title = effortLabel;
@@ -2671,20 +2981,45 @@ class CodexChatView extends ItemView {
     if (!this.modelSelect) return;
     const currentVal = this.modelSelect.value || this.plugin.settings.selectedModel;
     this.modelSelect.empty();
-    this.modelSelect.createEl("option", { value: "", text: "Model: Default" });
     const catalog = this.plugin.settings.modelCatalog || [];
-    if (catalog.length > 0) {
-      for (const m of catalog) {
-        this.modelSelect.createEl("option", { value: m.slug, text: m.displayName });
+    const deepSeekCatalog = this.deepSeekCatalog();
+
+    if (this.deepSeek) {
+      // A DeepSeek conversation stays on the DeepSeek route; switching back to
+      // ChatGPT would require a new Codex session.
+      const group = this.createModelGroup(DEEPSEEK_PROVIDER_LABEL);
+      for (const entry of deepSeekCatalog) {
+        group.createEl("option", {
+          value: encodeDeepSeekModel(entry.provider, entry.model),
+          text: entry.inputModalities.includes("image") ? entry.displayName : `${entry.displayName} · text only`,
+        });
       }
     } else {
-      for (const m of this.plugin.settings.modelPresets) {
-        this.modelSelect.createEl("option", { value: m, text: m });
+      const chatGpt = this.createModelGroup("ChatGPT");
+      chatGpt.createEl("option", { value: "", text: "Model: Default" });
+      if (catalog.length > 0) {
+        for (const m of catalog) {
+          chatGpt.createEl("option", { value: m.slug, text: m.displayName });
+        }
+      } else {
+        for (const m of this.plugin.settings.modelPresets) {
+          chatGpt.createEl("option", { value: m, text: m });
+        }
+      }
+      const deepSeek = this.createModelGroup(DEEPSEEK_PROVIDER_LABEL);
+      for (const entry of deepSeekCatalog) {
+        deepSeek.createEl("option", {
+          value: encodeDeepSeekModel(entry.provider, entry.model),
+          text: entry.inputModalities.includes("image") ? entry.displayName : `${entry.displayName} · text only`,
+        });
       }
     }
-    const allPresets = catalog.map(m => m.slug).concat(this.plugin.settings.modelPresets);
-    if (currentVal && allPresets.includes(currentVal)) {
+
+    const available = Array.from(this.modelSelect.options).map((option) => option.value);
+    if (currentVal && available.includes(currentVal)) {
       this.modelSelect.value = currentVal;
+    } else if (this.deepSeek) {
+      this.modelSelect.value = this.defaultDeepSeekValue();
     } else {
       this.modelSelect.value = "";
     }
@@ -2693,25 +3028,143 @@ class CodexChatView extends ItemView {
     this.updateOptionButtonLabels();
   }
 
+  private createModelGroup(label: string): HTMLOptGroupElement {
+    const group = this.modelSelect.ownerDocument.createElement("optgroup");
+    group.label = label;
+    this.modelSelect.appendChild(group);
+    return group;
+  }
+
   updateEffortDropdownOptions(): void {
     if (!this.effortSelect) return;
-    const currentModel = this.modelSelect.value;
-    const catalog = this.plugin.settings.modelCatalog || [];
-    const effortOptions = getEffortOptionsForModel(currentModel, catalog);
-    const currentVal = this.effortSelect.value || this.plugin.settings.reasoningEffort;
+    const deepSeek = this.isDeepSeekSelected();
+    const currentVal = this.effortSelect.value
+      || (deepSeek ? this.plugin.settings.deepSeekEffort : this.plugin.settings.reasoningEffort);
     this.effortSelect.empty();
-    for (const e of effortOptions) {
-      this.effortSelect.createEl("option", { value: e, text: `Effort: ${getEffortDisplayLabel(e)}` });
-    }
-    if (effortOptions.includes(currentVal)) {
-      this.effortSelect.value = currentVal;
+
+    if (deepSeek) {
+      for (const effort of getDeepSeekEffortOptions()) {
+        this.effortSelect.createEl("option", { value: effort.id, text: `Effort: ${effort.label}` });
+      }
+      const available = getDeepSeekEffortIds();
+      this.effortSelect.value = available.includes(currentVal) ? currentVal : DEFAULT_DEEPSEEK_EFFORT;
     } else {
-      const model = catalog.find((entry: any) => entry.slug === currentModel);
-      const fallback = model?.defaultReasoningLevel;
-      this.effortSelect.value = effortOptions.includes(fallback) ? fallback : effortOptions[0] || "default";
+      const currentModel = this.modelSelect.value;
+      const catalog = this.plugin.settings.modelCatalog || [];
+      const effortOptions = getEffortOptionsForModel(currentModel, catalog);
+      for (const e of effortOptions) {
+        this.effortSelect.createEl("option", { value: e, text: `Effort: ${getEffortDisplayLabel(e)}` });
+      }
+      if (effortOptions.includes(currentVal)) {
+        this.effortSelect.value = currentVal;
+      } else {
+        const model = catalog.find((entry: any) => entry.slug === currentModel);
+        const fallback = model?.defaultReasoningLevel;
+        this.effortSelect.value = effortOptions.includes(fallback) ? fallback : effortOptions[0] || "default";
+      }
     }
     this.renderEffortMenu();
     this.updateOptionButtonLabels();
+  }
+
+  /**
+   * Re-encode large images for DeepSeek so the inline ACP payload stays small
+   * enough for the Harness to admit it. Small images pass through untouched.
+   */
+  private async prepareDeepSeekImagePaths(paths: string[]): Promise<{ paths: string[]; cleanup: () => void }> {
+    const fs = require("fs");
+    const os = require("os");
+    const path = require("path");
+    let directory: string | null = null;
+    const cleanup = () => {
+      if (!directory) return;
+      try { fs.rmSync(directory, { recursive: true, force: true }); } catch {}
+    };
+    const prepared: string[] = [];
+    for (let index = 0; index < paths.length; index++) {
+      const original = paths[index];
+      let size = 0;
+      try { size = fs.statSync(original).size; } catch {}
+      if (!size || size <= ACP_IMAGE_SAFE_BYTES) {
+        prepared.push(original);
+        continue;
+      }
+      try {
+        const jpeg = await this.downscaleImageForAcp(original);
+        if (!jpeg) {
+          console.warn("Codex Renderer: could not downscale an image for DeepSeek", original);
+          prepared.push(original);
+          continue;
+        }
+        if (!directory) directory = fs.mkdtempSync(path.join(os.tmpdir(), "codex-renderer-deepseek-images-"));
+        const target = path.join(directory, `image-${index + 1}.jpg`);
+        fs.writeFileSync(target, jpeg);
+        prepared.push(target);
+      } catch {
+        prepared.push(original);
+      }
+    }
+    return { paths: prepared, cleanup };
+  }
+
+  private async downscaleImageForAcp(absPath: string): Promise<Buffer | null> {
+    let best: Buffer | null = null;
+    const attempts = [
+      { edge: ACP_IMAGE_MAX_EDGE, quality: 82 },
+      { edge: 1280, quality: 78 },
+      { edge: 1024, quality: 72 },
+    ];
+    for (const attempt of attempts) {
+      const bytes = await this.runSipsResize(absPath, attempt.edge, attempt.quality);
+      if (!bytes) continue;
+      best = bytes;
+      if (bytes.byteLength <= ACP_IMAGE_SAFE_BYTES) break;
+    }
+    return best;
+  }
+
+  /**
+   * macOS sips re-encodes any image Obsidian can display, including WebP, and
+   * avoids the tainted-canvas problem that breaks canvas.toDataURL on app://
+   * resources.
+   */
+  private runSipsResize(absPath: string, edge: number, quality: number): Promise<Buffer | null> {
+    return new Promise((resolve) => {
+      const fs = require("fs");
+      const os = require("os");
+      const path = require("path");
+      const { execFile } = require("child_process");
+      let directory: string | null = null;
+      const cleanup = () => {
+        if (!directory) return;
+        try { fs.rmSync(directory, { recursive: true, force: true }); } catch {}
+      };
+      try {
+        directory = fs.mkdtempSync(path.join(os.tmpdir(), "codex-renderer-resize-"));
+        const target = path.join(directory, "image.jpg");
+        execFile(
+          "/usr/bin/sips",
+          ["-Z", String(edge), "-s", "format", "jpeg", "-s", "formatOptions", String(quality), absPath, "--out", target],
+          { timeout: 30_000 },
+          (error: Error | null) => {
+            try {
+              if (error || !fs.existsSync(target)) {
+                resolve(null);
+                return;
+              }
+              resolve(fs.readFileSync(target));
+            } catch {
+              resolve(null);
+            } finally {
+              cleanup();
+            }
+          },
+        );
+      } catch {
+        cleanup();
+        resolve(null);
+      }
+    });
   }
 
   private resolveImagePath(filePath: string): string {

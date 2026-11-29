@@ -183,6 +183,12 @@ assertDeepEqual(buildImageArgs(["/path/to/img1.png", "/path/to/img2.jpg"]), ["-i
 }
 
 {
+  const executable = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex";
+  const resolved = resolveExecutablePath("codex", "/usr/bin:/bin", (candidate) => candidate === executable);
+  assert(resolved.path === executable, "resolve executable uses the current ChatGPT CLI wrapper path");
+}
+
+{
   const executable = "/Applications/ChatGPT.app/Contents/Resources/codex";
   const resolved = resolveExecutablePath("codex", "/usr/bin:/bin", (candidate) => candidate === executable);
   assert(resolved.path === executable, "resolve executable uses ChatGPT app fallback");

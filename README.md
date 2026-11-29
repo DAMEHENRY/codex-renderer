@@ -6,25 +6,37 @@ A thin Obsidian renderer UI for the official local [Codex CLI](https://github.co
 
 - **Official local CLI integration**: Codex requests use the official local CLI for session state, execution sandboxing, and ChatGPT subscription authentication.
 - **Zero API keys**: The plugin requires no direct OpenAI/Anthropic API keys and does not provide setting options for adding keys.
-- **Conversation history**: Codex CLI rollout files live under `~/.codex/sessions/`. DeepSeek Harness sessions live under `~/.dsh/sessions/`. The local `history.json` cache is for Obsidian UI convenience.
+- **Conversation history**: Codex CLI rollout files live under `~/.codex/sessions/`. DeepSeek Harness sessions live under `~/.dsh/sessions/`. The local `history.json` cache is for Obsidian UI convenience. A chat is bound to the provider it started on; pick a DeepSeek model before the first message (or switch from ChatGPT, which hands the recent context over).
 - **Codex App History vs CLI**: Codex app sidebar/history may not show non-interactive `codex exec` runs.
 - **Vault traces**: The standard vault importer reads Codex and DeepSeek Harness session files.
 
 ## Settings & CLI Argument Binding
 
-- **Model selection**: Configurable via a dropdown menu. If set, passes `-m <model>` to `codex exec`. The "Default" option passes no model parameter (letting local Codex configuration choose).
-- **Dynamic model catalog**: Models, display names, ordering, defaults, and supported reasoning levels are refreshed from the installed CLI via `codex debug models`. The bundled list is only an explicitly labelled offline fallback.
-- **Reasoning effort override**: Adjusts the reasoning depth of the selected model. Passed as a verified Codex configuration override using `-c model_reasoning_effort="<value>"`. The composer mirrors ChatGPT Codex's default product controls and labels: `Light`, `Medium`, `High`, `Extra High`, and `Ultra` when supported by the selected model. The CLI-only `max` level is not shown because the ChatGPT Codex UI excludes it by default.
+- **Model selection**: The composer's model menu has a **ChatGPT** group and a **DeepSeek** group. A ChatGPT choice passes `-m <model>` to `codex exec`; "Default" passes no model parameter (letting local Codex configuration choose). A DeepSeek choice routes that chat to DeepSeek Harness instead of Codex.
+- **Dynamic model catalog**: ChatGPT models, display names, ordering, defaults, and supported reasoning levels are refreshed from the installed CLI via `codex debug models`. DeepSeek models are read from the signed-in DeepSeek account's `/models` listing, the same source the Harness picker uses, and refresh automatically when the menu is opened (at most every five minutes) or from settings. Both bundled lists are only explicitly labelled offline fallbacks.
+- **Reasoning effort override**: The control follows the selected provider. ChatGPT chats keep the ChatGPT Codex labels — `Light`, `Medium`, `High`, `Extra High`, and `Ultra` when the model supports them — and pass `-c model_reasoning_effort="<value>"`. DeepSeek chats use DeepSeek's own levels, `Off`, `Low`, `High`, and `Max` (default `High`), and apply them to the ACP session; this mirrors the DeepSeek Harness client rather than Codex's names.
 - **Web search**: Toggleable in settings. If enabled, passes `--search` to the execution command.
 - **Sandbox mode**: Defaults to `workspace-write` (passes `--sandbox workspace-write` to `codex exec`).
 - **Approval policy**: `codex exec` does not accept the top-level `--ask-for-approval` flag, so the renderer does not pass approval-policy arguments. It also never uses dangerous overrides like `--dangerously-bypass-approvals-and-sandbox`.
 - **Renderer environment parity**: When Obsidian is launched from the macOS GUI, its environment may omit the merged ChatGPT app, legacy Codex.app, Codex primary runtime, and Homebrew paths. The renderer searches and prepends both `/Applications/ChatGPT.app/Contents/Resources` and the legacy Codex.app location before spawning the CLI, while retaining the other common tool paths. Desktop-only app tools such as Browser, Chrome, Computer Use, and image generation remain desktop capabilities, not renderer-provided CLI tools.
 
+## Direct DeepSeek models
+
+Pick a **DeepSeek** model in the composer's model menu to run that chat on DeepSeek Harness from the first message. The menu lists the models your signed-in account currently offers (for example `DeepSeek-V4.1-Flash` and `DeepSeek-V4-Pro`); the list is refreshed from the account listing, so newly rolled-out models appear without a plugin update. Switching to DeepSeek inside an existing ChatGPT chat carries up to 24,000 characters of recent completed turns into the new DeepSeek session.
+
+DeepSeek turns run over the Harness ACP profile, which lets the renderer apply the selected model and reasoning effort to the session before every turn, including on follow-ups. That means the model and effort can be changed mid-conversation. Text and PNG, JPEG, WebP or GIF images both go through ACP; text-only models are marked **· text only** in the menu (for example `DeepSeek-V4-Pro`) and the composer refuses an image before sending instead of failing mid-turn.
+
+Because ACP carries images inline as base64 and the Harness validator overflows on multi-megabyte payloads, images larger than about 1.4 MB are re-encoded to a JPEG with a 1568 px long edge before a DeepSeek turn. The original attachment stays unchanged in the chat; Codex turns still receive the original file. The Harness still needs the network and your signed-in DeepSeek account.
+
+**History** shows a DeepSeek conversation with its model name and the same action row as a ChatGPT chat: **Copy Resume** copies a `dsh --profile headless --session-id …` command, and **Copy Session ID** copies the id for use with a running Harness.
+
+The catalog refresh reads the account token from the Harness credential document (`$DSH_HOME/.credentials.yaml`, normally `~/.dsh/.credentials.yaml`) and sends it only to `https://api.deepseek.com/models`, exactly like the Harness does. If the file, token or network is unavailable, the composer falls back to the bundled `deepseek-flash` and `deepseek-v4-pro` entries and the settings page labels the catalog as a fallback.
+
 ## DeepSeek Harness fallback
 
-Enable **DeepSeek Harness fallback** in the plugin settings on a Mac with DeepSeek Harness installed in Applications and signed in. A new chat starts with Codex. After a detected connection failure or usage limit (including ChatGPT subscription caps), the plugin tries DeepSeek once if Codex has produced no reply or tool activity. DeepSeek receives the current request, including its text attachments and PNG, JPEG, WebP or GIF images, and up to 24,000 characters of recent completed chat. The Harness still connects to DeepSeek online.
+Enable **DeepSeek Harness fallback** in the plugin settings on a Mac with DeepSeek Harness installed in Applications and signed in. A new chat starts with Codex. After a detected connection failure or usage limit (including ChatGPT subscription caps), the plugin tries DeepSeek once if Codex has produced no reply or tool activity. DeepSeek receives the current request, including its text attachments and images, and up to 24,000 characters of recent completed chat. The fallback uses the last DeepSeek model and effort chosen in the composer, or `deepseek-flash` at `High` if none was chosen.
 
-Follow-ups use the DeepSeek session so it can retain context. Restart with **New Chat** to use Codex again, or open the original Codex chat in **History**. DeepSeek replies are labelled in the chat. **Rewind & edit** is available in Codex chats.
+Follow-ups use the DeepSeek session so it can retain context. Restart with **New Chat** to use Codex again, or open the original Codex chat in **History**. DeepSeek replies are labelled in the chat with their model. **Rewind & edit** is available in Codex chats; a DeepSeek chat keeps its conversation history in `~/.dsh/sessions/`.
 
 ## Rewind and edit
 

@@ -37,6 +37,7 @@ export function isImeCompositionEvent(event: { isComposing?: boolean; keyCode?: 
 }
 
 export const CODEX_CHILD_PATH_PREPEND = [
+  "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin",
   "/Applications/ChatGPT.app/Contents/Resources",
   "/Applications/Codex.app/Contents/Resources",
   `${homedir()}/.cache/codex-runtimes/codex-primary-runtime/dependencies/bin`,
@@ -47,6 +48,7 @@ export const CODEX_CHILD_PATH_PREPEND = [
 ];
 
 export const CODEX_CLI_ABSOLUTE_FALLBACKS = [
+  "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
   "/Applications/ChatGPT.app/Contents/Resources/codex",
   "/Applications/Codex.app/Contents/Resources/codex",
   "/opt/homebrew/bin/codex",
